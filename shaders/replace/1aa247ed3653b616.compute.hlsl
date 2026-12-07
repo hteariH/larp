@@ -40,7 +40,7 @@
 
 #include "view_heap_layout.hlsli"
 
-#define P precise
+#define P
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 
@@ -103,17 +103,12 @@ uint raw_add(Raw r, uint off)
 }
 
 // ---- the console's arithmetic ----
-float lmul(float a, float b) { P float r = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : r; }   // v_mul_legacy_f32
-float rcp_c(float x) { P float r = 1.0f / x; return r; }
+float lmul(float a, float b) { return a * b; }   // v_mul_legacy_f32
+float rcp_c(float x) { return rcp(x); }
 float sat(float x) { P float r = saturate(x); return r; }
 
 // v_med3_f32: with a NaN among the three the least of them (as the translation).
-float med3(float a, float b, float c)
-{
-    P float lo = min(a, b);
-    P float r = (isnan(a) || isnan(b) || isnan(c)) ? min(lo, c) : max(lo, min(max(a, b), c));
-    return r;
-}
+float med3(float a, float b, float c) { return max(min(a, b), min(max(a, b), c)); }
 
 uint mulhi_u32(uint a, uint b) { return uint((uint64_t(a) * uint64_t(b)) >> 32u); }
 

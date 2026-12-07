@@ -2252,6 +2252,21 @@ pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Opt-in fast-float lowering level (`LARP_FAST_FLOAT`):
+/// - `0` (default): exact console bit-for-bit emulation (all tests).
+/// - `1`: safe RDNA-native float lowering (`max_min`, `med3`, `fract`, `f16_bits` -> `legacyF32ToF16`,
+///   `v_mad`/`v_mac` -> `fmad`).
+/// - `2`: aggressive fast float (also emits DXIL `fast` flags on float ops, simplifies `trig_turns`,
+///   and lowers `v_mul_legacy_f32` -> `fmul` and `v_mad_legacy_f32`/`v_mac_legacy_f32` -> `fmad`).
+fn fast_float() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("LARP_FAST_FLOAT").ok().as_deref() {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
+}
+
 /// Whether an instruction of this name samples with implicit derivatives, which the console
 /// takes from the lanes of a quad (in a compute program: [`Lower::quad_lanes`]).
 fn implicit_derivatives(name: &str) -> bool {
@@ -2533,6 +2548,9 @@ impl<'a> Lower<'a> {
             }
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
+        if fast_float() >= 2 {
+            s.m.set_fast_math(true);
+        }
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
@@ -4871,8 +4889,11 @@ impl<'a> Lower<'a> {
     /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
     /// the compare and select DXIL specifies gives either zero.
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
-        let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        if fast_float() >= 1 {
+            return r;
+        }
+        let c = self.cur;
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -4917,6 +4938,11 @@ impl<'a> Lower<'a> {
     /// to a zero either way); an overflow is infinity to nearest, the largest half toward
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
+        if fast_float() >= 1 {
+            return self
+                .s
+                .op(self.cur, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
+        }
         let c = self.cur;
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -5043,6 +5069,9 @@ impl<'a> Lower<'a> {
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
         let median = self.binary(35, lo, t);
+        if fast_float() >= 1 {
+            return median;
+        }
         let least = self.binary(36, lo, third);
         let nan_a = self.is_nan_f32(a);
         let nan_b = self.is_nan_f32(b);
@@ -5059,8 +5088,11 @@ impl<'a> Lower<'a> {
     /// `below_one` prevents drivers (observed on NVIDIA) from folding
     /// `r > k ? k : r` into `minNum` (`FMNMX`) and swallowing NaN.
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
-        let c = self.cur;
         let r = self.unary(22, a);
+        if fast_float() >= 1 {
+            return r;
+        }
+        let c = self.cur;
         let limit = self.s.m.f32(threshold.to_bits());
         let k = self.s.m.f32(below_one.to_bits());
         let over = self.s.m.cmp(c, pred::OGE, r, limit);
@@ -5078,6 +5110,13 @@ impl<'a> Lower<'a> {
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
+        if fast_float() >= 2 {
+            let whole = self.unary(26, x);
+            let part = self.s.m.bin(c, Bin::Sub, x, whole);
+            let k = self.s.m.f32(TWO_PI.to_bits());
+            let angle = self.s.m.bin(c, Bin::Mul, part, k);
+            return self.unary(if cosine { 12 } else { 13 }, angle);
+        }
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
@@ -5121,6 +5160,9 @@ impl<'a> Lower<'a> {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if fast_float() >= 2 {
+            return m;
+        }
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
@@ -10538,24 +10580,39 @@ impl<'a> Lower<'a> {
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
-                        let m = self.s.m.bin(c, Bin::Mul, a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
+                        if fast_float() >= 1 {
+                            self.fmad(a, bb, acc)
+                        } else {
+                            let m = self.s.m.bin(c, Bin::Mul, a, bb);
+                            self.s.m.bin(c, Bin::Add, m, acc)
+                        }
                     }
                     _ => {
-                        let m = self.legacy_mul(inst, a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
+                        if fast_float() >= 2 {
+                            self.fmad(a, bb, acc)
+                        } else {
+                            let m = self.legacy_mul(inst, a, bb);
+                            self.s.m.bin(c, Bin::Add, m, acc)
+                        }
                     }
                 };
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = if name == "v_mad_legacy_f32" {
-                    self.legacy_mul(inst, a, bb)
+                let r = if name == "v_mad_legacy_f32" {
+                    if fast_float() >= 2 {
+                        self.fmad(a, bb, cc)
+                    } else {
+                        let m = self.legacy_mul(inst, a, bb);
+                        self.s.m.bin(c, Bin::Add, m, cc)
+                    }
+                } else if fast_float() >= 1 {
+                    self.fmad(a, bb, cc)
                 } else {
-                    self.s.m.bin(c, Bin::Mul, a, bb)
+                    let m = self.s.m.bin(c, Bin::Mul, a, bb);
+                    self.s.m.bin(c, Bin::Add, m, cc)
                 };
-                let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {

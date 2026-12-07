@@ -3369,12 +3369,27 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         passes = true;
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    // On AMD GPUs, fence BLAS->TLAS transitions within a batch (override with `LARP_BVH_FENCES=0/1`)
+    // without serializing independent BLAS builds against each other.
+    let bvh_fences = {
+        static BVH_FENCES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *BVH_FENCES.get_or_init(|| match std::env::var("LARP_BVH_FENCES").ok().as_deref() {
+            Some("0") => false,
+            Some(v) if !v.is_empty() => true,
+            _ => host().is_some_and(|h| h.is_amd()),
+        })
+    };
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
+        let mut built_blas = false;
+        for ((desc, k, slot), at) in descs.iter_mut().zip(&scratch_at) {
+            if bvh_fences && built_blas && jobs[*k].top {
+                l4.ResourceBarrier(&[uav_barrier()]);
+                built_blas = false;
+            }
             desc.ScratchAccelerationStructureData = match *at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
@@ -3384,6 +3399,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            if !jobs[*k].top {
+                built_blas = true;
+            }
         }
         l4.ResourceBarrier(&[uav_barrier()]);
     }

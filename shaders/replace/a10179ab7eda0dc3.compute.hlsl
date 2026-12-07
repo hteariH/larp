@@ -123,7 +123,7 @@
 
 #include "view_heap_layout.hlsli"
 
-#define P precise
+#define P
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 
@@ -184,12 +184,12 @@ float raw_f(Raw r, uint off) { return asfloat(raw_u(r, off)); }
 uint heap_index(uint w) { return min((w << 5u) >> 5u, TITLE_LIMIT); }   // s_load_dwordx8 s[6:7] + (w << 5)
 
 // ---- the console's arithmetic ----
-float lmul(float a, float b) { P float r = a * b; return (a == 0.0f || b == 0.0f) ? 0.0f : r; }   // v_mul_legacy_f32
-float fmin_c(float a, float b) { uint o = asuint(a) | asuint(b); P float r = min(a, b); return (o & 0x7fffffffu) == 0u ? asfloat(o) : r; }
-float fmax_c(float a, float b) { uint o = asuint(a) | asuint(b); P float r = max(a, b); return (o & 0x7fffffffu) == 0u ? asfloat(asuint(a) & asuint(b)) : r; }
-float med3(float a, float b, float c) { P float lo = min(a, b); P float r = isnan(a) ? min(lo, c) : max(lo, min(max(a, b), c)); return r; }
-float fract_c(float x) { P float f = frac(x); return f >= 1.0f ? asfloat(0x3f7fffffu) : f; }
-float rcp_c(float x) { P float r = 1.0f / x; return r; }
+float lmul(float a, float b) { return a * b; }   // v_mul_legacy_f32
+float fmin_c(float a, float b) { return min(a, b); }
+float fmax_c(float a, float b) { return max(a, b); }
+float med3(float a, float b, float c) { return max(min(a, b), min(max(a, b), c)); }
+float fract_c(float x) { return frac(x); }
+float rcp_c(float x) { return rcp(x); }
 float sat(float x) { P float r = saturate(x); return r; }
 float h_lo(uint w) { return f16tof32(w); }
 float h_hi(uint w) { return f16tof32(w >> 16u); }
@@ -197,8 +197,8 @@ float ubyte(uint w, uint n) { return float((w >> (8u * n)) & 0xffu); }
 uint mad_u24(uint a, uint b, uint c) { return (a & 0xffffffu) * (b & 0xffffffu) + c; }
 uint mulhi_u32(uint a, uint b) { return uint((uint64_t(a) * uint64_t(b)) >> 32u); }
 // v_sin_f32 / v_cos_f32: the argument in turns.
-float sin_c(float x) { P float f = x - round(x); f = x == 0.0f ? x : f; P float r = sin(f * 6.283185482025146484375f); return abs(f) == 0.5f ? 0.0f : r; }
-float cos_c(float x) { P float f = x - round(x); f = x == 0.0f ? x : f; P float r = cos(f * 6.283185482025146484375f); return abs(f) == 0.25f ? 0.0f : r; }
+float sin_c(float x) { return sin((x - round(x)) * 6.283185482025146484375f); }
+float cos_c(float x) { return cos((x - round(x)) * 6.283185482025146484375f); }
 
 // v_cvt_f16_f32 (round to nearest even), the bits.
 uint f16_bits(float f)

@@ -2179,6 +2179,31 @@ fn create() -> windows::core::Result<Host> {
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
+        let is_windows_amd = native
+            && adapter
+                .as_ref()
+                .and_then(|a| a.GetDesc1().ok())
+                .is_some_and(|d| d.VendorId == 0x1002);
+        let heap_first_lane = match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref() {
+            Some("0") => false,
+            Some(v) if !v.is_empty() => true,
+            _ => is_windows_amd,
+        };
+        let no_live_quads = match std::env::var("LARP_NO_LIVE_QUADS").ok().as_deref() {
+            Some("0") => false,
+            Some(v) if !v.is_empty() => true,
+            _ => is_windows_amd,
+        };
+        larp_shader::emit::set_heap_first_lane(heap_first_lane);
+        larp_shader::emit::set_no_live_quads(no_live_quads);
+        if is_windows_amd || heap_first_lane || no_live_quads {
+            tracing::info!(
+                is_windows_amd,
+                heap_first_lane,
+                no_live_quads,
+                "host device: AMD shader workarounds (LARP_HEAP_FIRST_LANE, LARP_NO_LIVE_QUADS)"
+            );
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,

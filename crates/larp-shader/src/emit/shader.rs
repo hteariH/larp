@@ -294,6 +294,21 @@ pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether pixel shaders scalarize dynamic uniform view-heap indices with `WaveReadLaneFirst`
+/// before clamping and `createHandleFromHeap` (Windows AMD RDNA 2/3/4 workaround `#906` for
+/// `0x887A0006` out-of-bounds view-heap page faults; compute shaders are untouched).
+static HEAP_FIRST_LANE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`HEAP_FIRST_LANE`].
+pub fn set_heap_first_lane(on: bool) {
+    HEAP_FIRST_LANE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`HEAP_FIRST_LANE`].
+pub fn heap_first_lane() -> bool {
+    HEAP_FIRST_LANE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -699,6 +714,16 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // Pixel-shader WaveReadLaneFirst heap-index scalarization (#906, Windows AMD):
+        // scalarize dynamic uniform view-heap indices into an SGPR before clamping and
+        // `createHandleFromHeap` so RDNA 2/3/4 cannot read an unclamped/divergent lane index.
+        let index = if self.pixel && !sampler && !nonuniform && !matches!(index, V::Const(_)) && heap_first_lane() {
+            self.flags |= flags::WAVE_OPS;
+            let i32t = self.t.i32;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)

@@ -128,7 +128,7 @@ pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_first_lane, heap_view_slot, set_heap_first_lane, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -423,13 +423,28 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
+/// Whether pixel shaders leave at the kill instead of running killed lanes with their quad
+/// (Windows AMD workaround `#353`/`#430` for `0x887A0006`).
+static NO_LIVE_QUADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`NO_LIVE_QUADS`].
+pub fn set_no_live_quads(on: bool) {
+    NO_LIVE_QUADS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`NO_LIVE_QUADS`].
+pub fn no_live_quads() -> bool {
+    NO_LIVE_QUADS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
 fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
-    if native.stage != HwStage::Ps {
+    if native.stage != HwStage::Ps || no_live_quads() {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
+        // When `no_live_quads()` is set (Windows AMD default), killed pixels leave at the kill.
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     match translate_structured(c, native, p) {
@@ -743,6 +758,25 @@ fn emit_forms(
                 if again.is_ok() && !wide {
                     return again;
                 }
+            }
+        }
+    }
+    // Wave64 hosts (AMD): a console wave64 compute program whose cross-lane operation
+    // (such as `half_sum` in `b22a16a178976e1b` / `a26a38d61f256901`) sits behind an early-out
+    // `s_cbranch_execz` still needs early-outs/skips stripped to translate cleanly.
+    if matches!(&original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && !host_uses_wave32()
+    {
+        for stripped in [ir::without_early_outs(p), ir::without_skips(p, false)] {
+            if let Some(p2) = stripped
+                && let Ok(st2) = structure::structure(&p2)
+                && let Ok(io2) = io::raise(&p2, native)
+                && let Ok(res2) = resource::track(&p2, &native.layout, native.stage, Some(&st2))
+                && let Ok((shader, _)) = emit_program(c, native, &p2, &st2, &io2, &res2)
+            {
+                return Ok(shader);
             }
         }
     }

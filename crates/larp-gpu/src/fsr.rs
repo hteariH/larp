@@ -107,6 +107,36 @@ const AUTO_EXPOSURE: u32 = 1 << 5;
 
 static WITHOUT_AUTO_EXPOSURE: OnceLock<bool> = OnceLock::new();
 static PRE_EXPOSURE: OnceLock<Option<f32>> = OnceLock::new();
+static REQUESTED_VERSION: OnceLock<Option<String>> = OnceLock::new();
+
+fn parse_requested_version(value: Option<&str>) -> Option<String> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() || matches!(trimmed.to_ascii_lowercase().as_str(), "default" | "auto") {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn requested_version() -> Option<&'static str> {
+    REQUESTED_VERSION
+        .get_or_init(|| parse_requested_version(std::env::var("LARP_FSR_VERSION").ok().as_deref()))
+        .as_deref()
+}
+
+fn match_version(requested: &str, offered: &[(u64, String)]) -> Option<(u64, String)> {
+    let req = requested.trim();
+    offered
+        .iter()
+        .find(|(_, name)| name.eq_ignore_ascii_case(req))
+        .or_else(|| {
+            let prefix = format!("{req}.");
+            offered.iter().find(|(_, name)| {
+                name.len() > prefix.len() && name[..prefix.len()].eq_ignore_ascii_case(&prefix)
+            })
+        })
+        .cloned()
+}
 
 fn parse_without_auto_exposure(value: Option<&str>) -> bool {
     value.is_some_and(|value| {
@@ -163,11 +193,21 @@ pub fn ready(library: ffx::Library) -> bool {
 static RUNNING: [Mutex<Option<String>>; 2] = [const { Mutex::new(None) }; 2];
 
 /// The version that answers: the one the last context made runs, else the
-/// newest the runtime offers (the one it picks).
+/// version the runtime will pick (honouring `LARP_FSR_VERSION` for AMD FSR).
 pub fn version(library: ffx::Library) -> Option<String> {
     let running = RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()).clone();
     running.or_else(|| {
-        if ready(library) { ffx::versions(library, ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1) } else { None }
+        if !ready(library) {
+            return None;
+        }
+        let offered = ffx::versions(library, ffx::CREATE_UPSCALE);
+        if library == ffx::Library::Amd
+            && let Some(req) = requested_version()
+            && let Some((_, matched)) = match_version(req, &offered)
+        {
+            return Some(matched);
+        }
+        offered.into_iter().next().map(|v| v.1)
     })
 }
 
@@ -276,9 +316,41 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    if version.is_some() {
-        backend.header.next = &mut version_desc.header;
+    let mut override_desc = None;
+    if library == ffx::Library::Amd
+        && let Some(req) = requested_version()
+    {
+        let offered = ffx::versions(library, ffx::CREATE_UPSCALE);
+        if let Some((id, matched)) = match_version(req, &offered) {
+            tracing::info!(
+                requested = req,
+                matched = matched.as_str(),
+                version_id = format_args!("{id:#x}"),
+                "FSR: selecting requested upscaler version (LARP_FSR_VERSION)"
+            );
+            override_desc = Some(ffx::OverrideVersion {
+                header: Header::new(ffx::OVERRIDE_VERSION),
+                version_id: id,
+            });
+        } else {
+            let avail: Vec<&str> = offered.iter().map(|(_, n)| n.as_str()).collect();
+            tracing::warn!(
+                requested = req,
+                available = ?avail,
+                "FSR: LARP_FSR_VERSION did not match any offered upscaler version; using runtime default"
+            );
+        }
     }
+    let mut chain_tail: *mut Header = std::ptr::null_mut();
+    if let Some(ov) = override_desc.as_mut() {
+        ov.header.next = chain_tail;
+        chain_tail = &mut ov.header;
+    }
+    if version.is_some() {
+        version_desc.header.next = chain_tail;
+        chain_tail = &mut version_desc.header;
+    }
+    backend.header.next = chain_tail;
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
         flags: if library == ffx::Library::Amd && without_auto_exposure() {
@@ -527,7 +599,26 @@ pub(crate) fn report(frames: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_pre_exposure, parse_without_auto_exposure};
+    use super::{match_version, parse_pre_exposure, parse_requested_version, parse_without_auto_exposure};
+
+    #[test]
+    fn fsr_version_override_parsing_and_matching() {
+        assert_eq!(parse_requested_version(None), None);
+        assert_eq!(parse_requested_version(Some("")), None);
+        assert_eq!(parse_requested_version(Some("auto")), None);
+        assert_eq!(parse_requested_version(Some(" default ")), None);
+        assert_eq!(parse_requested_version(Some(" 3.1 ")), Some("3.1".to_owned()));
+        let offered = vec![
+            (0x412, "4.1.2".to_owned()),
+            (0x316, "3.1.6".to_owned()),
+            (0x234, "2.3.4".to_owned()),
+        ];
+        assert_eq!(match_version("3.1", &offered), Some((0x316, "3.1.6".to_owned())));
+        assert_eq!(match_version("3.1.6", &offered), Some((0x316, "3.1.6".to_owned())));
+        assert_eq!(match_version("4", &offered), Some((0x412, "4.1.2".to_owned())));
+        assert_eq!(match_version("3.1.5", &offered), None);
+        assert_eq!(match_version("31", &offered), None);
+    }
 
     #[test]
     fn auto_exposure_override_only_disables_explicitly() {

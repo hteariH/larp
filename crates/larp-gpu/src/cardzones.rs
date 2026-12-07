@@ -931,6 +931,48 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    {
+        // Totals by kind of work (local diagnostic): draws, dispatches, the layer's own, gaps.
+        let mut by: std::collections::BTreeMap<String, (f64, f64)> = Default::default();
+        let mut compute: Vec<(f64, f64, String)> = Vec::new();
+        for (ms, n, _, name) in &all {
+            let kind = if name.starts_with(BETWEEN) {
+                if name == BETWEEN { "gaps (all)".to_owned() } else { continue }
+            } else if name.starts_with(DRAWS) {
+                "draws".to_owned()
+            } else if name.starts_with("compute ") {
+                compute.push((*ms, *n, name.clone()));
+                "dispatches".to_owned()
+            } else if name.starts_with("layer:") {
+                name.clone()
+            } else {
+                format!("other: {name}")
+            };
+            let e = by.entry(kind).or_default();
+            e.0 += ms;
+            e.1 += n;
+        }
+        compute.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut by: Vec<(String, (f64, f64))> = by.into_iter().collect();
+        by.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+        let line: Vec<String> = by.iter().map(|(k, (ms, n))| format!("{k} {ms:.3} ({n:.1})")).collect();
+        let top: Vec<String> =
+            compute.iter().take(25).map(|(ms, n, name)| format!("{name} {ms:.3} ({n:.1})")).collect();
+        let kinds = compute.len();
+        let tail: (f64, f64) = compute.iter().skip(25).fold((0.0, 0.0), |a, c| (a.0 + c.0, a.1 + c.1));
+        compute.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let most: Vec<String> =
+            compute.iter().take(25).map(|(ms, n, name)| format!("{name} {ms:.3} ({n:.1})")).collect();
+        tracing::info!(
+            "card time by kind (LARP_CARD_TIMES): {}; dispatches heaviest: {}; dispatch kinds {kinds}, past the 25 heaviest \
+             {:.3} ms in {:.1}; most dispatched: {}",
+            line.join("; "),
+            top.join("; "),
+            tail.0,
+            tail.1,
+            most.join("; ")
+        );
+    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);

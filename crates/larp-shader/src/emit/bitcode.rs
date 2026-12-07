@@ -296,9 +296,14 @@ pub(crate) struct Module {
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
+    /// Emit LLVM 3.7 `fast` fast-math flags (`0x1F`) on float binary ops (`LARP_FAST_FLOAT=2`).
+    fast_math: bool,
 }
 
 impl Module {
+    pub fn set_fast_math(&mut self, on: bool) {
+        self.fast_math = on;
+    }
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
@@ -1188,7 +1193,23 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        if self.fast_math
+                            && matches!(
+                                self.types[inst.ty.0 as usize],
+                                TypeDef::Float | TypeDef::Double
+                            )
+                            && matches!(
+                                op,
+                                Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv | Bin::URem
+                            )
+                        {
+                            // LLVM 3.7 FastMathFlags: UnsafeAlgebra|NoNaNs|NoInfs|NoSignedZeros|AllowReciprocal (`fast`).
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, 0x1F]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -1520,5 +1541,33 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
+    #[test]
+    fn fast_math_flags_only_change_float_binops() {
+        let make = |fast: bool, use_float: bool| {
+            let mut m = Module::default();
+            m.set_fast_math(fast);
+            let void = m.void();
+            let fty = m.func_ty(void, vec![]);
+            m.ptr(fty);
+            let _main = m.function("main", fty, None, true);
+            let b = m.new_block();
+            if use_float {
+                let a = m.f32(1.0f32.to_bits());
+                let c = m.f32(2.0f32.to_bits());
+                let _ = m.bin(b, Bin::Add, a, c);
+                let _ = m.bin(b, Bin::SDiv, a, c);
+            } else {
+                let a = m.i32(1);
+                let c = m.i32(2);
+                let _ = m.bin(b, Bin::Add, a, c);
+                let _ = m.bin(b, Bin::SDiv, a, c);
+            }
+            m.terminate(b, Term::Ret);
+            m.write()
+        };
+        assert_ne!(make(false, true), make(true, true));
+        assert_eq!(make(false, false), make(true, false));
     }
 }
